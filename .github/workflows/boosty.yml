@@ -1,0 +1,46 @@
+
+name: Boosty Monitor
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: boosty-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run Boosty monitor
+        env:
+          BOOSTY_BOT_TOKEN: ${{ secrets.BOOSTY_BOT_TOKEN }}
+        run: python boosty_bot.py
+
+      - name: Save publication history
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add boosty_seen.json
+          git diff --cached --quiet || git commit -m "Update Boosty history"
+          git push
+          
