@@ -13,12 +13,18 @@ TOKEN = os.environ["BOOSTY_BOT_TOKEN"]
 CHAT_ID = "@satantang"
 LIMIT = 100
 
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Mozilla/5.0",
+    "Referer": "https://boosty.to/"
+})
 
-def save_state(seen, initialized=True):
+
+def save_state(seen):
     temp = DB.with_suffix(".tmp")
     temp.write_text(
         json.dumps({
-            "initialized": initialized,
+            "initialized": True,
             "seen": sorted(seen)
         }, ensure_ascii=False, indent=2),
         encoding="utf-8"
@@ -27,9 +33,6 @@ def save_state(seen, initialized=True):
 
 
 def get_all_posts():
-    session = requests.Session()
-    session.headers.update({"User-Agent": "Mozilla/5.0"})
-
     posts = []
     offset = None
     used_offsets = set()
@@ -45,15 +48,15 @@ def get_all_posts():
         if offset:
             params["offset"] = offset
 
-        r = session.get(API, params=params, timeout=30)
-        r.raise_for_status()
-        result = r.json()
+        response = session.get(API, params=params, timeout=30)
+        response.raise_for_status()
+        result = response.json()
 
         data = result.get("data")
         extra = result.get("extra") or {}
 
         if not isinstance(data, list):
-            raise RuntimeError("Неожиданный ответ Boosty")
+            raise RuntimeError("Неверный ответ Boosty API")
 
         if not data:
             break
@@ -87,15 +90,17 @@ def get_all_posts():
 
 
 def get_post_details(post_id):
-    url = f"{API}{post_id}"
-    r = requests.get(
-        url,
-        params={"comments_limit": 0, "reply_limit": 0},
-        headers={"User-Agent": "Mozilla/5.0"},
+    response = session.get(
+        f"{API}{post_id}",
+        params={
+            "comments_limit": 0,
+            "reply_limit": 0
+        },
         timeout=30
     )
-    r.raise_for_status()
-    result = r.json()
+
+    response.raise_for_status()
+    result = response.json()
 
     if isinstance(result.get("data"), dict):
         return result["data"]
@@ -103,40 +108,34 @@ def get_post_details(post_id):
     return result
 
 
-def find_images(obj):
-    found = []
+def find_original_image(post):
+    images = []
 
-    def walk(item):
-        if isinstance(item, dict):
-            kind = str(item.get("type", "")).lower()
+    def scan(blocks):
+        if isinstance(blocks, dict):
+            if blocks.get("type") == "image":
+                url = blocks.get("url")
+                if isinstance(url, str):
+                    parsed = urlparse(url)
+                    if parsed.scheme == "https":
+                        images.append(url)
 
-            if "image" in kind or "photo" in kind:
-                for key in ("url", "src", "original", "imageUrl"):
-                    value = item.get(key)
-                    if isinstance(value, str):
-                        found.append(value)
+            for value in blocks.values():
+                if isinstance(value, (dict, list)):
+                    scan(value)
 
-                for key in ("content", "image", "media", "data"):
-                    if key in item:
-                        walk(item[key])
+        elif isinstance(blocks, list):
+            for item in blocks:
+                scan(item)
 
-            else:
-                for value in item.values():
-                    walk(value)
+    # Сначала ищем изображения в основном содержимом.
+    scan(post.get("data", []))
 
-        elif isinstance(item, list):
-            for value in item:
-                walk(value)
+    # Если там нет изображения, проверяем обложку/тизер.
+    if not images:
+        scan(post.get("teaser", []))
 
-    walk(obj)
-
-    valid = []
-    for url in found:
-        parsed = urlparse(url)
-        if parsed.scheme == "https" and url not in valid:
-            valid.append(url)
-
-    return valid
+    return images[0] if images else None
 
 
 def send_post(post):
@@ -150,66 +149,101 @@ def send_post(post):
         or "Новая публикация"
     )
 
-    title = html.escape(title)
+    image_url = find_original_image(details)
 
-    url = f"https://boosty.to/{BLOG}/posts/{post_id}"
-
-    images = find_images(details)
-
-    if not images:
+    if not image_url:
         raise RuntimeError(
-            f"У публикации {post_id} не удалось найти изображение. "
-            "Пост не отмечен отправленным."
+            f"Не найдено оригинальное изображение поста {post_id}"
         )
 
+    post_url = f"https://boosty.to/{BLOG}/posts/{post_id}"
+
+    # Загружаем оригинальное изображение.
+    image_response = session.get(
+        image_url,
+        timeout=60
+    )
+    image_response.raise_for_status()
+
+    image_data = image_response.content
+
+    if len(image_data) > 10 * 1024 * 1024:
+        raise RuntimeError(
+            f"Изображение слишком большое: {len(image_data)} байт"
+        )
+
+    content_type = image_response.headers.get(
+        "Content-Type", "image/jpeg"
+    ).split(";")[0]
+
+    extension = {
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/jpeg": "jpg"
+    }.get(content_type, "jpg")
+
     caption = (
-        f"<b>{title}</b>\n\n"
-        f'<a href="{html.escape(url, quote=True)}">'
+        f"<b>{html.escape(title)}</b>\n\n"
+        f'<a href="{html.escape(post_url, quote=True)}">'
         "Открыть публикацию на Boosty</a>"
     )
 
+    # Отправляем изображение с названием и ссылкой.
     response = requests.post(
         f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-        json={
+        data={
             "chat_id": CHAT_ID,
-            "photo": images[0],
-            "caption": caption,
+            "caption": caption[:1024],
             "parse_mode": "HTML"
+        },
+        files={
+            "photo": (
+                f"boosty_{post_id}.{extension}",
+                image_data,
+                content_type
+            )
         },
         timeout=60
     )
 
     response.raise_for_status()
-
     result = response.json()
 
     if not result.get("ok"):
         raise RuntimeError(
-            "Telegram не подтвердил отправку: "
-            + str(result)
+            f"Telegram не принял изображение: {result}"
         )
 
-    print("Отправлено:", title)
+    print("Успешно опубликовано:", title)
 
 
 def main():
     posts = get_all_posts()
 
     if DB.exists():
-        old_data = json.loads(DB.read_text(encoding="utf-8"))
+        old_data = json.loads(
+            DB.read_text(encoding="utf-8")
+        )
     else:
         old_data = None
 
-    if not isinstance(old_data, dict) or not old_data.get("initialized"):
+    # Если база ещё не инициализирована,
+    # сохраняем старые публикации без отправки.
+    if (
+        not isinstance(old_data, dict)
+        or not old_data.get("initialized")
+    ):
         seen = set()
 
         if isinstance(old_data, list):
             seen.update(str(x) for x in old_data)
 
         for post in posts:
-            seen.add(str(post.get("id") or post.get("postId")))
+            post_id = post.get("id") or post.get("postId")
+            seen.add(str(post_id))
 
         save_state(seen)
+
         print(
             "История сохранена:",
             len(seen),
@@ -224,17 +258,30 @@ def main():
         if str(p.get("id") or p.get("postId")) not in seen
     ]
 
+    sent = 0
+    failed = 0
+
+    # Публикуем новые записи от старых к свежим.
     for post in reversed(new_posts):
         post_id = str(post.get("id") or post.get("postId"))
 
-        send_post(post)
+        try:
+            send_post(post)
 
-        seen.add(post_id)
-        save_state(seen)
+            # Сохраняем ID только после успешной отправки.
+            seen.add(post_id)
+            save_state(seen)
+            sent += 1
+
+        except Exception as error:
+            failed += 1
+            print(
+                f"Ошибка публикации {post_id}: {error}"
+            )
 
     print(
-        "Проверка завершена. Новых публикаций:",
-        len(new_posts)
+        f"Проверка завершена. "
+        f"Отправлено: {sent}. Ошибок: {failed}."
     )
 
 
