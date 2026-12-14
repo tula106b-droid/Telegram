@@ -14,7 +14,7 @@ CHAT_ID = "@satantang"
 LIMIT = 100
 
 
-def save_state(seen, initialized):
+def save_state(seen, initialized=True):
     temp = DB.with_suffix(".tmp")
     temp.write_text(
         json.dumps({
@@ -39,29 +39,29 @@ def get_all_posts():
             "limit": LIMIT,
             "comments_limit": 0,
             "reply_limit": 0,
-            "is_only_allowed": "false",
+            "is_only_allowed": "false"
         }
 
         if offset:
             params["offset"] = offset
 
-        response = session.get(API, params=params, timeout=30)
-        response.raise_for_status()
-        result = response.json()
+        r = session.get(API, params=params, timeout=30)
+        r.raise_for_status()
+        result = r.json()
 
         data = result.get("data")
         extra = result.get("extra") or {}
 
         if not isinstance(data, list):
-            raise RuntimeError("Неожиданный ответ Boosty API")
+            raise RuntimeError("Неожиданный ответ Boosty")
 
         if not data:
             break
 
         posts.extend(
-            post for post in data
-            if isinstance(post, dict)
-            and (post.get("id") or post.get("postId"))
+            p for p in data
+            if isinstance(p, dict)
+            and (p.get("id") or p.get("postId"))
         )
 
         if extra.get("isLast") is True:
@@ -72,59 +72,124 @@ def get_all_posts():
         if not next_offset:
             if len(data) < LIMIT:
                 break
-            raise RuntimeError(
-                "Boosty не вернул следующий offset. "
-                "История не считается загруженной."
-            )
+            raise RuntimeError("Boosty не вернул offset")
 
         if next_offset in used_offsets:
-            raise RuntimeError("Boosty повторил offset. Остановка.")
+            raise RuntimeError("Повтор offset")
 
         used_offsets.add(next_offset)
         offset = next_offset
 
     if not posts:
-        raise RuntimeError(
-            "Boosty не вернул публикации. База не изменена."
-        )
+        raise RuntimeError("Boosty не вернул публикации")
 
     return posts
 
 
+def get_post_details(post_id):
+    url = f"{API}{post_id}"
+    r = requests.get(
+        url,
+        params={"comments_limit": 0, "reply_limit": 0},
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=30
+    )
+    r.raise_for_status()
+    result = r.json()
+
+    if isinstance(result.get("data"), dict):
+        return result["data"]
+
+    return result
+
+
+def find_images(obj):
+    found = []
+
+    def walk(item):
+        if isinstance(item, dict):
+            kind = str(item.get("type", "")).lower()
+
+            if "image" in kind or "photo" in kind:
+                for key in ("url", "src", "original", "imageUrl"):
+                    value = item.get(key)
+                    if isinstance(value, str):
+                        found.append(value)
+
+                for key in ("content", "image", "media", "data"):
+                    if key in item:
+                        walk(item[key])
+
+            else:
+                for value in item.values():
+                    walk(value)
+
+        elif isinstance(item, list):
+            for value in item:
+                walk(value)
+
+    walk(obj)
+
+    valid = []
+    for url in found:
+        parsed = urlparse(url)
+        if parsed.scheme == "https" and url not in valid:
+            valid.append(url)
+
+    return valid
+
+
 def send_post(post):
     post_id = str(post.get("id") or post.get("postId"))
-    title = html.escape(post.get("title") or "Новая публикация")
+
+    details = get_post_details(post_id)
+
+    title = (
+        details.get("title")
+        or post.get("title")
+        or "Новая публикация"
+    )
+
+    title = html.escape(title)
 
     url = f"https://boosty.to/{BLOG}/posts/{post_id}"
-    supplied_url = post.get("url")
 
-    if supplied_url:
-        parsed = urlparse(supplied_url)
-        if parsed.scheme == "https" and parsed.netloc == "boosty.to":
-            url = supplied_url
+    images = find_images(details)
 
-    message = (
-        "🆕 <b>Новая публикация на Boosty</b>\n\n"
+    if not images:
+        raise RuntimeError(
+            f"У публикации {post_id} не удалось найти изображение. "
+            "Пост не отмечен отправленным."
+        )
+
+    caption = (
         f"<b>{title}</b>\n\n"
         f'<a href="{html.escape(url, quote=True)}">'
-        "Открыть публикацию</a>"
+        "Открыть публикацию на Boosty</a>"
     )
 
     response = requests.post(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
         json={
             "chat_id": CHAT_ID,
-            "text": message,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": False,
+            "photo": images[0],
+            "caption": caption,
+            "parse_mode": "HTML"
         },
-        timeout=30,
+        timeout=60
     )
+
     response.raise_for_status()
 
     result = response.json()
+
     if not result.get("ok"):
-        raise RuntimeError("Telegram не подтвердил отправку")
+        raise RuntimeError(
+            "Telegram не подтвердил отправку: "
+            + str(result)
+        )
+
+    print("Отправлено:", title)
 
 
 def main():
@@ -135,47 +200,44 @@ def main():
     else:
         old_data = None
 
-    # Первый запуск новой версии:
-    # собираем всю историю, ничего не публикуем.
     if not isinstance(old_data, dict) or not old_data.get("initialized"):
         seen = set()
 
         if isinstance(old_data, list):
-            seen.update(str(item) for item in old_data)
+            seen.update(str(x) for x in old_data)
 
         for post in posts:
-            post_id = post.get("id") or post.get("postId")
-            seen.add(str(post_id))
+            seen.add(str(post.get("id") or post.get("postId")))
 
-        save_state(seen, True)
+        save_state(seen)
         print(
-            f"Первичная загрузка завершена. "
-            f"Сохранено ID: {len(seen)}. "
-            "Публикации в Telegram не отправлялись."
+            "История сохранена:",
+            len(seen),
+            "публикаций. Отправки не было."
         )
         return
 
     seen = set(old_data.get("seen", []))
 
     new_posts = [
-        post for post in posts
-        if str(post.get("id") or post.get("postId")) not in seen
+        p for p in posts
+        if str(p.get("id") or p.get("postId")) not in seen
     ]
 
-    # Сначала старые из найденных новых, затем самые свежие.
     for post in reversed(new_posts):
         post_id = str(post.get("id") or post.get("postId"))
 
         send_post(post)
 
         seen.add(post_id)
-        save_state(seen, True)
+        save_state(seen)
 
-        print("Опубликовано:", post.get("title", "Без названия"))
-
-    print("Проверка завершена. Новых публикаций:", len(new_posts))
+    print(
+        "Проверка завершена. Новых публикаций:",
+        len(new_posts)
+    )
 
 
 if __name__ == "__main__":
     main()
-        
+    
