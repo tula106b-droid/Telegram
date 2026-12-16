@@ -1,106 +1,171 @@
+
 import os
 import json
 import feedparser
 import requests
+import html
+
 from datetime import datetime, timezone, timedelta
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-# === Сюда вставь свои два YouTube Channel ID ===
 RSS_FEEDS = [
-    "https://www.youtube.com/feeds/videos.xml?channel_id=UCCkVBHWbA2fQlkQgSDSVzkQ",  # первый канал
-    "https://www.youtube.com/feeds/videos.xml?channel_id=UCoxVyr6d4OBKEY1dHhtEkRg"   # второй канал
+    "https://www.youtube.com/feeds/videos.xml?channel_id=UCCkVBHWbA2fQlkQgSDSVzkQ",
+    "https://www.youtube.com/feeds/videos.xml?channel_id=UCoxVyr6d4OBKEY1dHhtEkRg"
 ]
 
 SEEN_FILE = "seen.json"
-HOURS_LIMIT = 8  # Отправлять только видео/стримы за последние 8 часов
+HOURS_LIMIT = 8
+
 
 def load_seen():
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r") as f:
-            return set(json.load(f))
-    return set()
+    if not os.path.exists(SEEN_FILE):
+        return set()
+
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return set(data) if isinstance(data, list) else set()
+    except Exception as e:
+        print(f"Ошибка чтения seen.json: {e}")
+        raise
+
 
 def save_seen(seen):
-    with open(SEEN_FILE, "w") as f:
-        json.dump(list(seen), f)
+    temp_file = SEEN_FILE + ".tmp"
 
-def send_photo(photo_url, caption):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
-    data = {
-        "chat_id": CHAT_ID,
-        "photo": photo_url,
-        "caption": caption,
-        "parse_mode": "HTML"
-    }
-    requests.post(url, data=data, timeout=30)
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump(sorted(seen), f, ensure_ascii=False)
+
+    os.replace(temp_file, SEEN_FILE)
+
 
 def is_recent(entry):
-    """Проверяет, что видео/стрим опубликован не раньше чем HOURS_LIMIT часов назад"""
     try:
         published = entry.get("published_parsed") or entry.get("updated_parsed")
+
         if not published:
             return False
-        
+
         pub_time = datetime(*published[:6], tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
-        return (now - pub_time) <= timedelta(hours=HOURS_LIMIT)
-    except:
+        age = now - pub_time
+
+        return timedelta(minutes=-5) <= age <= timedelta(hours=HOURS_LIMIT)
+
+    except Exception as e:
+        print(f"Ошибка даты публикации: {e}")
         return False
+
+
+def send_telegram(entry):
+    title = html.escape(entry.get("title", "Новое видео"))
+    link = entry.get("link", "")
+
+    caption = (
+        f"<b>{title}</b>\n\n"
+        f'<a href="{html.escape(link, quote=True)}">Смотреть на YouTube</a>'
+    )
+
+    thumbnail = None
+
+    if entry.get("media_thumbnail"):
+        thumbnail = entry.media_thumbnail[0].get("url")
+
+    elif entry.get("media_content"):
+        thumbnail = entry.media_content[0].get("url")
+
+    if thumbnail:
+        api_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+        response = requests.post(
+            api_url,
+            data={
+                "chat_id": CHAT_ID,
+                "photo": thumbnail,
+                "caption": caption,
+                "parse_mode": "HTML"
+            },
+            timeout=30
+        )
+    else:
+        api_url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        response = requests.post(
+            api_url,
+            data={
+                "chat_id": CHAT_ID,
+                "text": caption,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": False
+            },
+            timeout=30
+        )
+
+    response.raise_for_status()
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
+
+    return True
+
 
 def main():
     seen = load_seen()
     new_seen = set(seen)
 
+    sent = 0
+    errors = 0
+
     for feed_url in RSS_FEEDS:
-        feed = feedparser.parse(feed_url)
-        
-        for entry in reversed(feed.entries[:8]):  # смотрим последние 8
-            video_id = entry.get("yt_videoid")
-            if not video_id:
-                try:
-                    video_id = entry.link.split("v=")[-1].split("&")[0]
-                except:
+        try:
+            feed = feedparser.parse(feed_url)
+
+            if feed.bozo and not feed.entries:
+                print(f"Ошибка RSS: {feed_url}")
+                errors += 1
+                continue
+
+            for entry in reversed(feed.entries[:8]):
+                video_id = entry.get("yt_videoid")
+
+                if not video_id:
+                    video_id = entry.get("id", "").split(":")[-1]
+
+                if not video_id:
                     continue
-            
-            if video_id in seen:
-                continue
 
-            # Главный фильтр — только свежие видео и стримы
-            if not is_recent(entry):
-                continue
+                if video_id in new_seen:
+                    continue
 
-            title = entry.title
-            link = entry.link
+                if not is_recent(entry):
+                    continue
 
-            # Превью
-            thumbnail = None
-            if "media_thumbnail" in entry and entry.media_thumbnail:
-                thumbnail = entry.media_thumbnail[0]["url"]
-            elif hasattr(entry, "media_content") and entry.media_content:
-                thumbnail = entry.media_content[0].get("url")
+                try:
+                    send_telegram(entry)
 
-            caption = f"<b>{title}</b>\n\n<a href=\"{link}\">Смотреть на YouTube</a>"
+                    # Запоминаем сразу, чтобы не отправить повторно
+                    # даже при повторении ID в другом RSS-канале.
+                    new_seen.add(video_id)
+                    save_seen(new_seen)
 
-            try:
-                if thumbnail:
-                    send_photo(thumbnail, caption)
-                else:
-                    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-                    requests.post(url, data={
-                        "chat_id": CHAT_ID,
-                        "text": caption,
-                        "parse_mode": "HTML",
-                        "disable_web_page_preview": False
-                    }, timeout=30)
-                
-                print(f"Отправлено: {title}")
-                new_seen.add(video_id)
-            except Exception as e:
-                print(f"Ошибка: {e}")
+                    sent += 1
+                    print(f"Отправлено: {entry.get('title')} ({video_id})")
+
+                except Exception as e:
+                    errors += 1
+                    print(f"Ошибка отправки {video_id}: {e}")
+
+        except Exception as e:
+            errors += 1
+            print(f"Ошибка обработки RSS: {e}")
 
     save_seen(new_seen)
 
+    print(f"Проверка завершена. Отправлено: {sent}. Ошибок: {errors}.")
+    print(f"Всего сохранено ID: {len(new_seen)}")
+
+
 if __name__ == "__main__":
     main()
+    
