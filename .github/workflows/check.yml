@@ -37,7 +37,7 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add seen.json
+          git add seen.json youtube_initialized.json
           if ! git diff --cached --quiet; then
             git commit -m "Update seen videos"
             git push
