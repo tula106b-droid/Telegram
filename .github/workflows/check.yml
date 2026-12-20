@@ -1,3 +1,4 @@
+
 name: Check YouTube
 
 on:
@@ -33,14 +34,14 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python main.py
 
-      - name: Commit seen.json
-        run: git add seen.json youtube_initialized.json
+      - name: Save bot state
+        run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add seen.json youtube_initialized.json
           if ! git diff --cached --quiet; then
-            git commit -m "Update seen videos"
+            git commit -m "Update YouTube bot state"
             git push
           else
-            echo "No changes to seen.json"
+            echo "No changes to bot state"
           fi
