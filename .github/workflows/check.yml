@@ -34,7 +34,7 @@ jobs:
         run: python main.py
 
       - name: Commit seen.json
-        run: |
+        run:git add seen.json youtube_initialized.json
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add seen.json youtube_initialized.json
